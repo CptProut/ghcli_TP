@@ -1,0 +1,372 @@
+# Dossier d'exploitation – Nextcloud Enterprise (SFS)
+
+Nov 19, 2026 · @Capitaine
+
+## 0. Fiche document
+
+Ce dossier donne à l'équipe d'exploitation ce qu'il lui faut pour surveiller, dépanner, sauvegarder et restaurer la plateforme Nextcloud Enterprise du service SFS. La procédure d'installation n'y figure pas : elle est sur Confluence (lien à ajouter).
+
+Le socle (OS, Apache, PHP, PostgreSQL) est maintenu par l'hébergeur. Ce dossier détaille les opérations sur la couche applicative Nextcloud. Pour le reste, il dit à qui s'adresser.
+
+**Public :** exploitation N1/N2, astreinte, administrateurs Nextcloud.
+
+Les passages *\[À compléter\]* signalent une information propre à l'infrastructure, à renseigner avant la diffusion.
+
+| Version | Date | Auteur | Modification |
+| --- | --- | --- | --- |
+| 0.1 | 19/11/2026 | Capitaine | Création |
+
+## 1. Présentation du service
+
+SFS est la plateforme de partage de fichiers avec les partenaires externes. Elle tourne sur Nextcloud Enterprise Edition et remplace l'ancienne solution de partage.
+
+| Élément | Valeur |
+| --- | --- |
+| Usage | Échange de fichiers avec les partenaires externes |
+| Utilisateurs | Internes et partenaires ; 10 à 20 connexions simultanées au maximum |
+| Authentification | SSO SAML, l'IdP faisant le lien avec l'annuaire (pas de connexion LDAP directe) ; comptes locaux Nextcloud pour les partenaires *\[À confirmer\]* |
+| Exposition | Pas d'exposition directe à Internet : accès via une VIP ; le certificat TLS est porté par la VM (Apache) |
+| Criticité | *\[À compléter : P1/P2/P3\]* |
+| Plages de service | *\[À compléter : ex. 24/7, support en heures ouvrées\]* |
+| Fenêtre de maintenance | *\[À compléter : ex. mardi 20h-22h\]* |
+| RTO / RPO cibles | *\[À compléter : ex. 4 h / 24 h\]* |
+| Propriétaire métier | *\[À compléter\]* |
+
+## 2. Répartition des responsabilités
+
+L'hébergeur maintient le socle : Apache, PHP, PostgreSQL et, *\[à confirmer\]*, l'OS et les sauvegardes. La DSI administre l'application Nextcloud : configuration, utilisateurs, SSO, mises à jour et certificat TLS de la VM. Face à un incident, on détermine d'abord s'il vient du socle ou de l'application, pour savoir qui le traite.
+
+**Point d'attention :** toute montée de version de PHP ou de PostgreSQL par l'hébergeur doit être validée par la DSI au préalable. Une version de PHP non supportée par la version de Nextcloud installée rend le service indisponible. Ce contrôle est à inscrire dans la convention de service avec l'hébergeur.
+
+## 3. Architecture technique
+
+Tout le service tient sur une seule VM RHEL 9 : Apache, PHP-FPM, Nextcloud, PostgreSQL en local et Redis. Les utilisateurs y accèdent via une VIP qui laisse passer le trafic chiffré : le certificat TLS est porté par la VM.
+
+&#91;embedded content: Architecture SFS · 1 VM, 5 composants, 2 responsables\]
+
+La couleur indique qui gère chaque composant. Les blocs sans couleur ont un responsable encore à confirmer.
+
+### Inventaire
+
+| Élément | Valeur |
+| --- | --- |
+| VM | *\[hostname\]* – *\[IP\]* |
+| Sizing | 4 vCPU / 8 Go RAM – disque *\[À compléter\]* |
+| OS | RHEL 9.8 |
+| Nextcloud | Enterprise Edition *\[version\]* (installé depuis l'archive .zip officielle) |
+| Serveur web | Apache *\[version\]* (hébergeur) |
+| PHP | *\[version\]* + PHP-FPM (hébergeur) |
+| Base de données | PostgreSQL *\[version\]*, locale sur la VM (hébergeur) |
+| Cache / verrous | Redis *\[version\]* (local, socket ou port à préciser) |
+| URL d'accès | *\[https://…\]* |
+| VIP | *\[nom / IP\]* – transmet le trafic TLS à la VM |
+| Certificat TLS | Porté par Apache sur la VM, renouvelé à la main – émetteur et date d'expiration \[À compléter\] |
+
+### Emplacements clés
+
+| Quoi | Chemin |
+| --- | --- |
+| Code Nextcloud | *\[ex. /var/www/nextcloud\]* – noté `$NC` dans la suite |
+| Données utilisateurs | *\[ex. /srv/nextcloud-data\]* |
+| Configuration | `$NC/config/config.php` |
+| Log applicatif | `<datadirectory>/nextcloud.log` (ou valeur de `logfile`) |
+| Logs Apache | `/var/log/httpd/` |
+| Logs PHP-FPM | `/var/log/php-fpm/` |
+| Logs PostgreSQL | `/var/lib/pgsql/data/log/` *\[À confirmer\]* |
+| Crontab Nextcloud | `crontab -u apache -l` |
+| Certificat et clé TLS | \[ex. /etc/pki/tls/certs/ et /etc/pki/tls/private/\] |
+
+### Matrice de flux
+
+| Source | Destination | Port | Usage |
+| --- | --- | --- | --- |
+| Utilisateurs | VIP | 443/TCP | Accès web et clients de synchronisation |
+| VIP | VM Nextcloud | *443*/TCP | Trafic applicatif |
+| VM Nextcloud | IdP SAML | 443/TCP | Métadonnées SAML *\[À confirmer\]* |
+| VM Nextcloud | Relais SMTP | 25 ou 587/TCP | Notifications et partages par e-mail |
+| VM Nextcloud | Serveurs Nextcloud (updates, app store) | 443/TCP | Mises à jour, via proxy si besoin |
+| Supervision | VM Nextcloud | *\[agent / 443\]* | Sondes |
+| Sauvegarde | VM Nextcloud | *\[À compléter\]* | Agent de sauvegarde |
+| Admins | VM Nextcloud | 22/TCP via CyberArk | Administration |
+
+## 4. Accès et comptes
+
+L'accès à la VM se fait uniquement par CyberArk, en SSO. Les secrets sont dans CyberArk et nulle part ailleurs, ni dans ce document.
+
+| Compte | Type | Usage | Où est le secret |
+| --- | --- | --- | --- |
+| *\[compte admin système\]* | Linux (sudo) | Connexion à la VM, commandes `occ` | CyberArk – coffre *\[À compléter\]* |
+| `apache` | Linux, sans connexion | Exécute Nextcloud, `occ` et le cron | – |
+| *\[admin Nextcloud\]* | Compte local Nextcloud | Administration web (secours si le SSO est en panne) | CyberArk |
+| *\[utilisateur BDD\]* | PostgreSQL | Connexion de Nextcloud à la base (dans `config.php`) | CyberArk / hébergeur |
+
+Toutes les commandes `occ` se lancent avec le compte du serveur web :
+
+```bash
+sudo -u apache php $NC/occ <commande>
+```
+
+Si le SSO SAML est en panne, on peut se connecter avec un compte local via l'URL `https://<url>/login?direct=1`. Le compte admin local doit donc rester actif et avoir un mot de passe à jour.
+
+## 5. Démarrage, arrêt et contrôle
+
+Pour toute intervention, on passe d'abord Nextcloud en mode maintenance, puis on arrête les services du haut vers le bas. Les services du socle appartiennent à l'hébergeur. *\[À confirmer : la DSI a-t-elle le droit de les redémarrer elle-même en astreinte, ou doit-elle passer par l'hébergeur ?\]*
+
+### Arrêt propre
+
+1. Activer le mode maintenance : `sudo -u apache php $NC/occ maintenance:mode --on`
+2. Arrêter Apache : `systemctl stop httpd`
+3. Arrêter PHP-FPM : `systemctl stop php-fpm`
+4. Arrêter Redis : `systemctl stop redis`
+5. Arrêter PostgreSQL : `systemctl stop postgresql` *\[nom exact du service à confirmer\]*
+
+### Démarrage
+
+1. Démarrer PostgreSQL, puis Redis, puis PHP-FPM, puis Apache.
+2. Vérifier l'état : `sudo -u apache php $NC/occ status`
+3. Désactiver le mode maintenance : `sudo -u apache php $NC/occ maintenance:mode --off`
+
+### Contrôles de bon fonctionnement
+
+| Contrôle | Commande / action | Résultat attendu |
+| --- | --- | --- |
+| Services du socle | `systemctl is-active httpd php-fpm redis postgresql` | `active` x4 |
+| État Nextcloud | `sudo -u apache php $NC/occ status` | `installed: true`, `maintenance: false`, `needsDbUpgrade: false` |
+| Page de statut | `curl -s https://<url>/status.php` | JSON avec `"maintenance":false` |
+| Contrôles intégrés | `sudo -u apache php $NC/occ setupchecks` | Aucune erreur |
+| Dernière exécution du cron | Administration > Paramètres de base | Moins de 10 minutes |
+| Connexion SSO | Connexion avec un compte de test via SAML | Accès aux fichiers |
+| Partage externe | Ouverture d'un lien de partage de test | Téléchargement OK |
+
+## 6. Supervision
+
+La sonde principale est la page `status.php` interrogée à travers la VIP : elle confirme en une requête que la chaîne VIP → Apache → PHP → base est opérationnelle. Les autres contrôles servent à voir venir les pannes. Les seuils proposés ci-dessous sont à ajuster.
+
+| Point de contrôle | Seuil proposé | Sévérité | Action / destinataire |
+| --- | --- | --- | --- |
+| `https://<url>/status.php` (via la VIP) | HTTP ≠ 200 ou `maintenance:true` pendant plus de 5 min | Critique | Diagnostic § 11 ; astreinte DSI |
+| Services httpd, php-fpm, postgresql, redis | Service arrêté | Critique | Hébergeur, en informant la DSI |
+| Espace disque du répertoire `data` | > 80 % / > 90 % | Alerte / critique | DSI (purge, quotas) ou hébergeur (extension) |
+| Espace disque PostgreSQL | > 80 % / > 90 % | Alerte / critique | Hébergeur |
+| Espace disque `/` et `/var` | > 85 % | Alerte | Hébergeur |
+| Dernière exécution du cron Nextcloud | > 15 min | Alerte | DSI – § 7 |
+| CPU / RAM de la VM | > 90 % pendant 15 min | Alerte | DSI + hébergeur |
+| Expiration du certificat TLS de la VM | < 30 jours | Alerte | DSI – renouvellement (§ 9) |
+| Expiration du certificat de signature SAML (IdP et SP) | < 30 jours | Alerte | DSI + équipe IAM |
+| Erreurs dans `nextcloud.log` (niveau ≥ 3) | Pic anormal *\[seuil à définir\]* | Info | DSI |
+| Sauvegarde de la nuit | En échec | Critique | Hébergeur, en informant la DSI |
+
+Outil de supervision : *\[À compléter\]*. Les alertes critiques partent vers *\[OpsGenie / file d'astreinte à préciser\]*.
+
+Pour superviser les métriques applicatives (utilisateurs actifs, stockage, etc.), on peut interroger l'API `https://<url>/ocs/v2.php/apps/serverinfo/api/v1/info?format=json` avec un jeton dédié (app **serverinfo**).
+
+## 7. Tâches planifiées
+
+Le cron système Nextcloud est la seule tâche planifiée indispensable. S'il ne tourne plus, plusieurs fonctions s'arrêtent sans bruit : nettoyage, expiration des partages, notifications, corbeille.
+
+| Tâche | Fréquence | Compte | Commande / outil | Responsable |
+| --- | --- | --- | --- | --- |
+| Cron Nextcloud | Toutes les 5 min | `apache` | `*/5 * * * * php -f $NC/cron.php` | DSI |
+| Sauvegarde de la base | *\[quotidienne ?\]* | *\[À compléter\]* | *\[pg\_dump / outil hébergeur\]* | Hébergeur |
+| Sauvegarde des fichiers | *\[quotidienne ?\]* | *\[À compléter\]* | *\[outil\]* | Hébergeur |
+| Rotation de `nextcloud.log` | Automatique | – | Paramètre `log_rotate_size` dans `config.php` | DSI |
+| Rotation des logs Apache / PHP | Quotidienne | root | logrotate | Hébergeur |
+| *\[Scripts maison éventuels\]* |  |  |  |  |
+
+Vérification : `crontab -u apache -l`. Le mode d'exécution des tâches de fond doit être réglé sur « Cron » : `sudo -u apache php $NC/occ background:cron`.
+
+## 8. Sauvegarde et restauration
+
+Une sauvegarde n'est utilisable que si quatre éléments sont sauvegardés au même moment : la base, le répertoire `data`, `config.php` et, si le chiffrement est activé, les clés. Une base et des fichiers sauvegardés à des moments différents produisent des incohérences (fichiers fantômes, partages cassés).
+
+### Périmètre
+
+| Élément | Contenu | Fréquence | Rétention | Responsable |
+| --- | --- | --- | --- | --- |
+| Base PostgreSQL | Dump complet de la base Nextcloud | *\[À compléter\]* | *\[À compléter\]* | Hébergeur |
+| Répertoire `data` | Fichiers des utilisateurs, `nextcloud.log`, clés de chiffrement | *\[À compléter\]* | *\[À compléter\]* | Hébergeur |
+| `$NC/config/` | `config.php` (contient `secret`, `passwordsalt`, `instanceid`) | À chaque modification + quotidienne | *\[À compléter\]* | Hébergeur / DSI |
+| `$NC/themes`, apps personnalisées | Le cas échéant | Après chaque modification | – | DSI |
+| Snapshot de la VM | VM complète | Avant chaque mise à jour | Quelques jours | Hébergeur |
+
+**Chiffrement côté serveur** *\[À confirmer : activé ou non\]* : s'il est activé (mode Master Key), les clés se trouvent dans `<data>/files_encryption/` et sont protégées par le `secret` de `config.php`. Si l'un des deux est perdu, les fichiers sont définitivement illisibles.
+
+**Cohérence** : la sauvegarde est faite *\[À compléter : en mode maintenance / par snapshot cohérent / dump puis fichiers\]*. À fixer avec l'hébergeur.
+
+### Restauration complète
+
+1. Ouvrir un incident et prévenir les utilisateurs.
+2. Activer le mode maintenance (si l'instance répond encore).
+3. Demander à l'hébergeur de restaurer, à partir du **même point de sauvegarde** : le répertoire `data`, `$NC/config/config.php`, puis la base (suppression et recréation de la base, puis import du dump).
+4. Vérifier les propriétaires : `chown -R apache:apache $NC <data>`, et le contexte SELinux si besoin : `restorecon -Rv <data> $NC`.
+5. Resynchroniser l'index des fichiers : `sudo -u apache php $NC/occ files:scan --all`.
+6. Les clients de synchronisation doivent savoir que des données ont changé : `sudo -u apache php $NC/occ maintenance:data-fingerprint`.
+7. Désactiver le mode maintenance, puis faire les contrôles du § 5.
+
+### Restauration d'un fichier ou d'un dossier
+
+Commencer par la corbeille et les versions de l'utilisateur, dans l'interface web. Sinon, l'hébergeur restaure le fichier dans `<data>/<utilisateur>/files/`, puis on lance `sudo -u apache php $NC/occ files:scan --path="<utilisateur>/files/<chemin>"`.
+
+### Tests de restauration
+
+| Date | Type | Résultat | Durée | Par |
+| --- | --- | --- | --- | --- |
+| *\[À planifier avant la mise en production\]* | Complète, sur une VM de test |  |  |  |
+
+## 9. Procédures courantes
+
+La plupart des actions d'administration se font dans l'interface web avec un compte administrateur. Les commandes ci-dessous sont l'équivalent en ligne de commande, utile en astreinte ou pour des traitements en masse. Toutes commencent par `sudo -u apache php $NC/occ`.
+
+### Utilisateurs et partenaires
+
+| Action | Commande `occ` |
+| --- | --- |
+| Lister les utilisateurs | `user:list` |
+| Créer un compte local partenaire | `user:add --display-name="Nom" --group="<groupe>" <login>` |
+| Désactiver / réactiver un compte | `user:disable <login>` / `user:enable <login>` |
+| Réinitialiser un mot de passe local | `user:resetpassword <login>` |
+| Voir la dernière connexion | `user:lastseen <login>` |
+| Supprimer un compte (avec ses fichiers) | `user:delete <login>` – après validation du propriétaire métier |
+| Modifier un quota | `user:setting <login> files quota "10 GB"` |
+| Gérer les groupes | `group:list`, `group:adduser <groupe> <login>` |
+
+Procédure d'arrivée et de départ d'un partenaire : *\[À compléter : qui demande, qui valide, délai, groupe à utiliser\]*.
+
+### Fichiers et partages
+
+| Action | Commande `occ` |
+| --- | --- |
+| Re-scanner les fichiers d'un utilisateur | `files:scan <login>` |
+| Lister les partages d'un utilisateur | `sharing:list --owner=<login>` *\[selon la version\]* |
+| Transférer les fichiers d'un utilisateur qui part | `files:transfer-ownership <ancien> <nouveau>` |
+| Vider la corbeille d'un utilisateur | `trashbin:cleanup <login>` |
+| Supprimer les verrous de fichiers bloqués | `maintenance:mode --on`, puis vider Redis (`redis-cli FLUSHALL`, uniquement si Redis ne sert qu'à Nextcloud), puis `maintenance:mode --off` |
+
+### Maintenance de la base
+
+| Action | Commande `occ` |
+| --- | --- |
+| Ajouter les index manquants | `db:add-missing-indices` |
+| Ajouter les colonnes / clés manquantes | `db:add-missing-columns`, `db:add-missing-primary-keys` |
+| Convertir les colonnes en bigint | `db:convert-filecache-bigint` (en mode maintenance) |
+| Réparer l'instance | `maintenance:repair` |
+
+### SSO SAML
+
+| Action | Où |
+| --- | --- |
+| Mettre à jour le certificat de l'IdP | Administration > SSO & SAML (app `user_saml`) |
+| Exporter les métadonnées SP | `https://<url>/apps/user_saml/saml/metadata` |
+| Désactiver le SSO en urgence | `app:disable user_saml` (repli sur les comptes locaux) |
+
+### Renouvellement du certificat TLS
+
+Le certificat est porté par Apache sur la VM et se renouvelle à la main. Planifier le renouvellement au moins 30 jours avant l'expiration. Comme Apache est géré par l'hébergeur, on se coordonne avec lui pour le rechargement *\[à confirmer\]*.
+
+1. Obtenir le nouveau certificat et sa chaîne d'intermédiaires *\[auprès de qui : à compléter\]*.
+2. Vérifier que la clé et le certificat vont ensemble : `openssl x509 -noout -modulus -in cert.pem | md5sum` et `openssl rsa -noout -modulus -in key.pem | md5sum` doivent donner le même résultat.
+3. Déposer les fichiers aux emplacements du § 3 (clé en `600`, propriétaire root) ; garder l'ancien certificat pour un retour arrière.
+4. Tester la configuration Apache : `apachectl configtest`.
+5. Recharger Apache sans couper les sessions : `systemctl reload httpd`.
+6. Vérifier le certificat présenté, en direct et via la VIP : `openssl s_client -connect <url>:443 -servername <url> </dev/null | openssl x509 -noout -dates -issuer`.
+7. Mettre à jour la date d'expiration dans l'inventaire (§ 3) et dans la supervision.
+
+## 10. Mises à jour
+
+Nextcloud se met à jour une version majeure à la fois, jamais en en sautant une. Chaque mise à jour se fait dans une fenêtre de maintenance, après un snapshot de la VM demandé à l'hébergeur. Les mises à jour du socle (PHP, PostgreSQL) doivent être compatibles avec la version de Nextcloud : voir le § 2.
+
+### Rythme
+
+- Versions mineures (correctifs de sécurité) : *\[À compléter : ex. dans le mois qui suit leur sortie\]*.
+- Versions majeures : *\[À compléter : ex. une fois par an, après validation en recette\]*.
+- Veille : bulletins de sécurité et notifications du portail client Nextcloud Enterprise.
+
+### Mise à jour de Nextcloud (depuis l'archive .zip)
+
+1. Vérifier les prérequis de la version cible : version de PHP, version de PostgreSQL, compatibilité des apps installées.
+2. Demander un snapshot de la VM et une sauvegarde de la base à l'hébergeur (§ 8).
+3. Activer le mode maintenance : `occ maintenance:mode --on`.
+4. Déplacer l'ancien code : `mv $NC $NC.old`.
+5. Décompresser la nouvelle archive à la place de `$NC`.
+6. Recopier `config/config.php` (et `data/` s'il se trouve dans `$NC`) ainsi que les apps tierces absentes de l'archive.
+7. Remettre les droits : `chown -R apache:apache $NC` (et `restorecon -Rv $NC` si besoin).
+8. Lancer la mise à jour : `sudo -u apache php $NC/occ upgrade`.
+9. Lancer les réparations : `occ db:add-missing-indices`, puis `occ maintenance:repair`.
+10. Désactiver le mode maintenance et faire les contrôles du § 5.
+11. Garder `$NC.old` quelques jours, puis le supprimer.
+
+### Retour arrière
+
+En cas d'échec de `occ upgrade` : restaurer le snapshot de la VM, ou bien restaurer `$NC.old` et la base sauvegardée à l'étape 2. Nextcloud ne sait pas revenir à une version antérieure par lui-même.
+
+### Apps
+
+- Lister les mises à jour disponibles : `occ app:update --showonly`.
+- Mettre à jour : `occ app:update --all` (en mode maintenance).
+
+## 11. Incidents connus et dépannage
+
+Commencer par `occ status` et la fin de `nextcloud.log`. Ces deux éléments suffisent dans la plupart des cas à savoir si le problème vient du socle (hébergeur) ou de l'application (DSI).
+
+### Lire les logs
+
+- Log applicatif, lisible : `sudo -u apache php $NC/occ log:tail 50` (ou `tail -f <data>/nextcloud.log | jq`).
+- Apache : `/var/log/httpd/error_log` ; PHP-FPM : `/var/log/php-fpm/www-error.log`.
+- PostgreSQL : logs du moteur (hébergeur).
+
+### Symptômes fréquents
+
+| Symptôme | Cause probable | Action | Qui |
+| --- | --- | --- | --- |
+| Page « mode maintenance » | Mode maintenance resté actif après une intervention | `occ maintenance:mode --off` | DSI |
+| Erreur 502 / 503 | PHP-FPM ou Apache arrêté | `systemctl status php-fpm httpd` | Hébergeur |
+| « Internal Server Error » avec trace dans `nextcloud.log` | Base injoignable, droits sur les fichiers, app défectueuse | Lire le log ; si une app est en cause : `occ app:disable <app>` | DSI, puis hébergeur si c'est la base |
+| Erreur d'accès à la base | PostgreSQL arrêté, disque plein, trop de connexions | `systemctl status postgresql`, `df -h` | Hébergeur |
+| Le SSO échoue, les comptes locaux fonctionnent | Certificat de l'IdP changé ou expiré, horloge décalée | Vérifier le certificat dans la configuration SAML ; `chronyc tracking` | DSI + IAM |
+| « Fichier verrouillé » (erreur 423) | Verrou resté dans Redis après une coupure | Voir § 9, purge des verrous | DSI |
+| Fichiers visibles sur le disque mais absents de l'interface | Index désynchronisé | `occ files:scan <login>` | DSI |
+| Interface lente | Cron arrêté, Redis arrêté, ressources saturées | Dernière exécution du cron, `redis-cli ping`, `top` | DSI + hébergeur |
+| Upload d'un gros fichier en échec | Limites de PHP, d'Apache ou de la VIP | `upload_max_filesize`, `post_max_size`, `LimitRequestBody`, timeout de la VIP | Hébergeur / réseau |
+| Mauvaise URL ou mauvaise IP dans les liens / logs | `trusted_proxies` ou `overwrite*` mal réglés derrière la VIP | Vérifier `trusted_proxies`, `overwriteprotocol`, `overwrite.cli.url` | DSI |
+| Avertissements dans Administration > Vue d'ensemble | Index manquants, configuration PHP | `occ setupchecks` ; § 9 | DSI / hébergeur |
+| Erreur de certificat dans le navigateur ou les clients de synchronisation | Certificat de la VM expiré ou chaîne d'intermédiaires incomplète | openssl s\_client -connect \<url>:443 -showcerts ; renouveler (§ 9) | DSI + hébergeur (Apache) |
+
+### Support éditeur
+
+Pour un incident applicatif non résolu : ouvrir un ticket sur le portail Nextcloud Enterprise *\[URL et n° de contrat à compléter\]*. Joindre le rapport système (Administration > Support, ou `occ support:report` selon la version) et un extrait de `nextcloud.log`.
+
+## 12. Sécurité et conformité
+
+Le service échange des fichiers avec l'extérieur. Les règles de partage et la traçabilité sont donc les deux points que la sécurité et le DPO examineront.
+
+| Sujet | Règle en place | Paramétrage |
+| --- | --- | --- |
+| Liens de partage publics | *\[À compléter : autorisés ou non, mot de passe obligatoire\]* | Administration > Partage |
+| Expiration des partages | *\[ex. 30 jours par défaut, obligatoire\]* | Administration > Partage |
+| Antivirus | Aucun : ClamAV a été retiré du périmètre. Risque accepté par *\[À compléter\]* le *\[date\]* | – |
+| Chiffrement côté serveur | *\[Activé (Master Key) / non activé\]* | `occ encryption:status` |
+| Chiffrement en transit | TLS de bout en bout jusqu'à la VM (certificat porté par Apache) | VIP / Apache |
+| Journal d'audit | App `admin_audit` *\[activée ?\]*, fichier `<data>/audit.log` | `occ app:list` |
+| Durée de conservation des logs | *\[À compléter\]* | `log_rotate_size`, logrotate |
+| Protection contre la force brute | Native ; adresses de la VIP dans `trusted_proxies` | `occ security:bruteforce:reset <ip>` |
+| Comptes partenaires inactifs | *\[À compléter : revue tous les X mois\]* | `user:lastseen` |
+| Données personnelles (RGPD) | *\[À compléter : finalité, durée de conservation des fichiers, lien vers le registre\]* | – |
+| Correctifs de sécurité | Nextcloud : DSI (§ 10) ; socle : hébergeur | – |
+
+## 13. Contacts et escalade
+
+L'astreinte DSI qualifie l'incident (§ 11). Si le problème vient du socle, elle ouvre un ticket chez l'hébergeur. Si c'est un problème applicatif qu'elle ne parvient pas à résoudre, elle sollicite le support Nextcloud.
+
+| Rôle | Nom / équipe | Contact | Horaires |
+| --- | --- | --- | --- |
+| Responsable applicatif Nextcloud | *\[À compléter\]* |  |  |
+| Astreinte DSI | *\[À compléter\]* | OpsGenie *\[planning\]* | 24/7 *\[?\]* |
+| Hébergeur – support | *\[À compléter\]* | *\[portail / téléphone\]* | *\[selon le contrat\]* |
+| Équipe réseau (VIP) | *\[À compléter\]* |  |  |
+| Équipe IAM (IdP SAML) | *\[À compléter\]* |  |  |
+| Support Nextcloud Enterprise | Nextcloud GmbH | *\[portail + n° de contrat\]* | *\[selon la souscription\]* |
+| Propriétaire métier SFS | *\[À compléter\]* |  |  |
+
+### Communication aux utilisateurs
+
+Pour une indisponibilité prévue ou un incident de plus de *\[30 min\]* : *\[À compléter : canal, qui prévient les partenaires externes, modèle de message\]*.
