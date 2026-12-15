@@ -1,12 +1,7 @@
 (async () => {
-  const url = '/remote.php/dav/files/' + encodeURIComponent(OC.getCurrentUser().uid) + '/';
-  const test = async (nom, jeton) => {
-    const r = await fetch(url, { method: 'PROPFIND', headers: { requesttoken: jeton, Depth: '0' } });
-    const m = (await r.text()).match(/<s:message>(.*?)<\/s:message>/s);
-    console.log(nom, r.status, m ? m[1] : '');
-  };
-  await test('Jeton de la page', OC.requestToken);
   const c = await fetch('/index.php/csrftoken', { cache: 'no-store' });
-  console.log('csrftoken', c.status);
-  if (c.ok) await test('Jeton neuf', (await c.json()).token);
+  const t = encodeURIComponent((await c.json()).token);
+  const u = '/remote.php/dav/files/' + encodeURIComponent(OC.getCurrentUser().uid) + '/';
+  const r = await fetch(u + '?requesttoken=' + t, { method: 'PROPFIND', headers: { Depth: '0' } });
+  console.log('Jeton dans URL', r.status);
 })();
