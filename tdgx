@@ -1,1 +1,1 @@
-curl -s -o /dev/null -D - -H 'Pragma: akamai-x-cache-on, akamai-x-check-cacheable' https://sfs.nickel.eu/index.php/csrftoken | grep -iE 'x-cache|x-check|cache-control|age'
+res
