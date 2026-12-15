@@ -1,7 +1,2 @@
-(async () => {
-  const t = (await (await fetch('/index.php/csrftoken', { cache: 'no-store' })).json()).token;
-  const u = '/remote.php/dav/files/' + encodeURIComponent(OC.getCurrentUser().uid) + '/';
-  const a = await fetch(u, { method: 'PROPFIND', headers: { Depth: '0', requesttoken: t } });
-  const b = await fetch(u + '?requesttoken=' + encodeURIComponent(t), { method: 'PROPFIND', headers: { Depth: '0' } });
-  console.log('en-tete', a.status, '| URL', b.status);
-})();
+sudo sh -c 'grep -hE "logout|PROPFIND" /var/log/httpd/*access*log' | sed -E 's/requesttoken=[^ "]*/requesttoken=XXX/g' | tail -n 20
+sudo grep -RniE "requesttoken|RequestHeader" /etc/httpd/
